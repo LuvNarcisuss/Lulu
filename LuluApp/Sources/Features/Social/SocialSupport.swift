@@ -237,7 +237,7 @@ func publisherIdentity(_ profileID: String, store: TravelStore, onOpen: @escapin
 
 /// A passive caption overlay; the enclosing cover remains the only tap target.
 @MainActor
-func attachWorkCaption(to cover: UIButton, location: String? = nil, likes: Int?) {
+func attachWorkCaption(to cover: UIButton, location: String? = nil, likes: Int?, comments: Int? = nil) {
     let heart = UIImageView(image: UIImage(named: "icon-heart")?.withRenderingMode(.alwaysTemplate))
     heart.tintColor = UIColor(red: 1, green: 0.25, blue: 0.28, alpha: 1)
     heart.contentMode = .scaleAspectFit
@@ -245,7 +245,17 @@ func attachWorkCaption(to cover: UIButton, location: String? = nil, likes: Int?)
     heart.heightAnchor.constraint(equalToConstant: 18).isActive = true
     let count = text(likes.map { $0.formatted() } ?? "—", 14, color: .white)
     count.numberOfLines = 1
-    let likesRow = line([heart, count, UIView()], spacing: 5)
+    let countsRow = line([heart, count], spacing: 5)
+    if let comments {
+        let icon = UIImageView(image: UIImage(named: "icon-comment"))
+        icon.contentMode = .scaleAspectFit
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        icon.heightAnchor.constraint(equalTo: icon.widthAnchor).isActive = true
+        countsRow.setCustomSpacing(12, after: count)
+        countsRow.addArrangedSubview(icon)
+        countsRow.addArrangedSubview(text(comments.formatted(), 14, color: .white))
+    }
+    countsRow.addArrangedSubview(UIView())
     var views: [UIView] = []
     if let location {
         let label = text(location, 12, color: .white)
@@ -253,7 +263,7 @@ func attachWorkCaption(to cover: UIButton, location: String? = nil, likes: Int?)
         label.lineBreakMode = .byTruncatingTail
         views.append(label)
     }
-    views.append(likesRow)
+    views.append(countsRow)
     let caption = column(views, spacing: 2)
     caption.isLayoutMarginsRelativeArrangement = true
     caption.directionalLayoutMargins = .init(top: 7, leading: 9, bottom: 8, trailing: 9)
@@ -267,5 +277,7 @@ func attachWorkCaption(to cover: UIButton, location: String? = nil, likes: Int?)
         caption.trailingAnchor.constraint(equalTo: cover.trailingAnchor),
         caption.bottomAnchor.constraint(equalTo: cover.bottomAnchor)
     ])
-    cover.accessibilityHint = likes.map { "\($0) likes" } ?? "Likes unavailable"
+    let likeDescription = likes.map { "\($0.formatted()) likes" } ?? "Likes unavailable"
+    cover.accessibilityHint = [likeDescription, comments.map { "\($0.formatted()) comments" }]
+        .compactMap { $0 }.joined(separator: ", ")
 }

@@ -14,6 +14,7 @@ class ClipFeedController: TravelNoticeScreen, UIScrollViewDelegate, UIAdaptivePr
     private var initialIndex: Int
     private let discovery: Bool
     private var emptyState: UIView?
+    private weak var emptyFeedLabel: UILabel?
     private let paging = UIScrollView()
     private let pages = UIStackView()
     private var films: [FilmPage] = []
@@ -127,7 +128,7 @@ class ClipFeedController: TravelNoticeScreen, UIScrollViewDelegate, UIAdaptivePr
             self.navigationController?.pushViewController(ShortsSearchController(store: self.store), animated: true)
         }
         let create = iconButton("icon-camera", label: "Create a travel video") { [weak self] in
-            guard let self else { return }
+            guard let self, self.requireAccount(store: self.store) else { return }
             self.navigationController?.pushViewController(CreationController(store: self.store), animated: true)
         }
         let toolbar = line([appLogoView(), title, UIView(), search, create], spacing: 8)
@@ -144,7 +145,9 @@ class ClipFeedController: TravelNoticeScreen, UIScrollViewDelegate, UIAdaptivePr
         if clips.isEmpty {
             let empty = column()
             if discovery {
-                empty.addArrangedSubview(text("No travel videos available.", 25, color: .white, display: true))
+                let label = text(emptyFeedMessage, 25, color: .white, display: true)
+                empty.addArrangedSubview(label)
+                emptyFeedLabel = label
             } else {
                 notice("This film is no longer available.")
                 empty.addArrangedSubview(action("Go back", icon: "icon-back", filled: false) { [weak self] in
@@ -333,7 +336,8 @@ class ClipFeedController: TravelNoticeScreen, UIScrollViewDelegate, UIAdaptivePr
         if manuallyPaused { player.pause() } else { resumeIfAllowed() }
     }
     private func toggle(_ action: String, clip: Record, table: String) {
-        guard !busy else { return }; busy = true
+        guard !busy, requireAccount(store: store) else { return }
+        busy = true
         let enabled = !store.rows(table).contains { $0.string("clip_id") == clip.id }
         Task { [weak self] in
             guard let self else { return }; defer { self.busy = false }
@@ -341,9 +345,14 @@ class ClipFeedController: TravelNoticeScreen, UIScrollViewDelegate, UIAdaptivePr
             catch { self.notice(error.localizedDescription) }
         }
     }
+    private var emptyFeedMessage: String {
+        store.hasLoadedCatalog ? "No travel videos available." : "Loading videos…"
+    }
+
     private func refreshInteractions() {
         guard !refreshingFeed else { return }
         if discovery { reloadDiscovery() }
+        emptyFeedLabel?.text = emptyFeedMessage
         for film in films { film.updateCounts(store: store) }
         _ = closeHiddenClip()
     }
@@ -359,6 +368,7 @@ class ClipFeedController: TravelNoticeScreen, UIScrollViewDelegate, UIAdaptivePr
     }
 
     private func showComments(_ clip: Record) {
+        guard requireAccount(store: store) else { return }
         covered = true; player.pause()
         let controller = CommentsController(store: store, clipID: clip.id)
         let nav = UINavigationController(rootViewController: controller)
@@ -381,10 +391,12 @@ class ClipFeedController: TravelNoticeScreen, UIScrollViewDelegate, UIAdaptivePr
         covered = true; player.pause()
         var choices: [(String, Bool, () -> Void)] = []
         let publisherID = clip.string("publisher_id")
-        if !clip.bool("is_private"), publisherID != store.userID {
+        if !clip.bool("is_private"), !store.isAuthenticated || publisherID != store.userID {
             choices.append(("Report video", false, { [weak self] in
                 guard let self else { return }
                 self.covered = false
+                self.resumeIfAllowed()
+                guard self.requireAccount(store: self.store) else { return }
                 self.navigationController?.pushViewController(ReportController(store: self.store, kind: "clip", targetID: clip.id), animated: true)
             }))
             if !publisherID.isEmpty {
@@ -407,6 +419,9 @@ class ClipFeedController: TravelNoticeScreen, UIScrollViewDelegate, UIAdaptivePr
         present(dialog, animated: true); dialog.presentationController?.delegate = self
     }
     private func block(_ clip: Record) {
+        covered = false
+        resumeIfAllowed()
+        guard requireAccount(store: store) else { return }
         // A blocked film detail can close as soon as the refreshed feed arrives.
         let previousScreen = navigationController?.viewControllers.dropLast().last as? TravelNoticeScreen
         let feedbackScreen = discovery ? self : (previousScreen ?? self)
@@ -493,6 +508,7 @@ private final class FilmPage: UIView {
     let retry = TravelApp.action("Retry film", icon: "icon-refresh", filled: false) {}
     private let clip: Record
     private lazy var likeButton = iconButton("icon-heart-outline", label: "Like video", selectedIcon: "icon-heart") { [weak self] in self?.onLike?() }
+    private lazy var commentButton = iconButton("icon-comment", label: "Open comments") { [weak self] in self?.onComments?() }
     private lazy var saveButton = iconButton("icon-save-outline", label: "Save video", selectedIcon: "icon-save") { [weak self] in self?.onSave?() }
     private let likeCount = text("", 12, color: .white)
     private let saveCount = text("", 12, color: .white)
@@ -547,8 +563,13 @@ private final class FilmPage: UIView {
             avatarContainer.alignment = .center
             rail.addArrangedSubview(avatarContainer)
         }
+        for label in [likeCount, commentCount] {
+            label.numberOfLines = 1
+            label.adjustsFontSizeToFitWidth = true
+            label.isAccessibilityElement = false
+        }
         railItem(likeButton, likeCount)
-        railItem(iconButton("icon-comment", label: "Open comments") { [weak self] in self?.onComments?() }, commentCount)
+        railItem(commentButton, commentCount)
         railItem(saveButton, saveCount)
         railItem(iconButton("icon-share", label: "Share video") { [weak self] in self?.onShare?() })
         railItem(iconButton("icon-more", label: "More options") { [weak self] in self?.onMore?() })
@@ -662,9 +683,12 @@ private final class FilmPage: UIView {
         likeButton.accessibilityLabel = liked ? "Unlike video" : "Like video"
         saveButton.isSelected = saved
         saveButton.accessibilityLabel = saved ? "Remove from saved videos" : "Save video"
-        likeCount.text = store.contentLikeCount(kind: "clips", id: clip.id).map { $0.formatted() } ?? "—"
-        likeCount.accessibilityLabel = liked ? "Liked" : "Like"
+        let likes = store.contentLikeCount(kind: "clips", id: clip.id)?.formatted()
+        let comments = store.clipCommentCount(for: clip.id)?.formatted()
+        likeCount.text = likes ?? "—"
+        likeButton.accessibilityValue = likes
         saveCount.text = saved ? "Saved" : "Save"
-        commentCount.text = "\(store.visibleComments(for: clip.id).count)"
+        commentCount.text = comments ?? "—"
+        commentButton.accessibilityValue = comments
     }
 }

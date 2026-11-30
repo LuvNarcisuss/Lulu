@@ -219,7 +219,7 @@ final class ExploreController: TravelScreen, MLNMapViewDelegate, UIPopoverPresen
             }
             do {
                 try await self.store.refresh()
-                try await self.store.refreshCoinState()
+                if self.store.isAuthenticated { try await self.store.refreshCoinState() }
                 self.discoveryOrder = nextDiscoveryOrder(self.destinations, after: previous)
                 self.refreshingDestinations = false
                 self.render()
@@ -289,6 +289,10 @@ final class ExploreController: TravelScreen, MLNMapViewDelegate, UIPopoverPresen
 
     private func renderList(_ places: [Record]) {
         results.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        guard store.hasLoadedCatalog else {
+            results.addArrangedSubview(text("Loading destinations…", 21, display: true))
+            return
+        }
         results.addArrangedSubview(text("\(places.count) places to explore", 21, display: true))
         if places.isEmpty {
             results.addArrangedSubview(card([text("No places found", 23, display: true), text("Try another region or a shorter search.", 16, color: Palette.muted)]))
@@ -321,6 +325,7 @@ final class ExploreController: TravelScreen, MLNMapViewDelegate, UIPopoverPresen
         }
     }
     private func updateMapNotice() {
+        mapStatus.text = store.hasLoadedCatalog ? "No places found" : "Loading destinations…"
         updateProblem(showingMap && mapLoadFailed ? "The street map could not be loaded." : nil, for: "map")
         mapStatus.isHidden = mapLoadFailed || !noMapResults
         retryMap.isHidden = !mapLoadFailed || mapStyleURL == nil
@@ -475,7 +480,7 @@ final class PlaceController: TravelScreen {
         updateProblem(nil, for: "place")
         title = place.string("city", fallback: "Destination")
         let report = iconButton("icon-report", label: "Report guide") { [weak self] in
-            guard let self else { return }
+            guard let self, self.requireAccount() else { return }
             self.push(ReportController(store: self.store, kind: "place", targetID: self.placeID))
         }
         let hide = iconButton("icon-block", label: "Hide guide") { [weak self] in self?.hideGuide() }
@@ -487,10 +492,13 @@ final class PlaceController: TravelScreen {
         let saved = store.rows("saved_places").contains { $0.string("place_id") == placeID }
         content.addArrangedSubview(line([
             action(saved ? "Saved" : "Save place", icon: saved ? "icon-save" : "icon-save-outline", filled: false) { [weak self] in
-                guard let self else { return }
+                guard let self, self.requireAccount() else { return }
                 self.run { try await self.store.perform("place.save", ["place_id": .string(self.placeID), "enabled": .bool(!saved)]) }
             },
-            action("Add to journey", icon: "icon-journeys") { [weak self] in guard let self else { return }; self.push(JourneyPickerController(store: self.store, placeID: self.placeID)) }
+            action("Add to journey", icon: "icon-journeys") { [weak self] in
+                guard let self, self.requireAccount() else { return }
+                self.push(JourneyPickerController(store: self.store, placeID: self.placeID))
+            }
         ]))
         content.addArrangedSubview(card([
             text("Before you go", 24, display: true),
@@ -506,7 +514,7 @@ final class PlaceController: TravelScreen {
         let guides = store.rows("guides").filter { $0.string("place_id") == placeID }
         let offers = store.guideOffers.filter {
             $0.string("place_id") == placeID &&
-            ($0.string("status") == "published" || $0.string("author_id") == store.userID) &&
+            ($0.string("status") == "published" || (store.isAuthenticated && $0.string("author_id") == store.userID)) &&
             ($0.string("author_id").isEmpty || !isBlocked($0.string("author_id"), store: store))
         }
         let orderedOffers = offers.sorted {
@@ -514,23 +522,20 @@ final class PlaceController: TravelScreen {
             let right = $1.string("guide_id") == preferredGuideID ? 0 : 1
             return left == right ? $0.string("guide_id") < $1.string("guide_id") : left < right
         }
-        if store.hasCoinState {
+        if !store.isAuthenticated || store.hasCoinState {
             let reported = Set(store.rows("reports").filter { $0.string("target_kind") == "guide" }.map { $0.string("target_id") })
             for offer in orderedOffers where !reported.contains(offer.string("guide_id")) {
                 let guide = guides.first { $0.id == offer.string("guide_id") }
                 content.addArrangedSubview(guideCard(offer, guide: guide))
             }
         } else {
-            for guide in guides {
-                content.addArrangedSubview(card(guideContent(guide)))
-            }
             content.addArrangedSubview(action("Refresh guide prices", icon: "icon-refresh", filled: false) { [weak self] in
                 guard let self else { return }
                 self.run { try await self.store.refreshCoinState() }
             })
         }
         content.addArrangedSubview(action("Write a guide for this place", icon: "icon-add", filled: false) { [weak self] in
-            guard let self else { return }
+            guard let self, self.requireAccount() else { return }
             self.push(GuideEditorController(store: self.store, place: place))
         })
         let clips = store.rows("clips").filter { $0.string("place_id") == placeID }
@@ -549,9 +554,11 @@ final class PlaceController: TravelScreen {
     }
     private func guideCard(_ offer: Record, guide: Record?) -> UIView {
         let author = offer.string("author_id")
-        let mine = author == store.userID
+        let mine = store.isAuthenticated && author == store.userID
         let guideID = offer.string("guide_id")
-        let price = offer.int("price_coins")
+        guard let price = offer.nonnegativeCount("price_coins") else {
+            return card([text(offer.string("title"), 24, display: true), text("Price unavailable", 14, color: Palette.muted)])
+        }
         var views: [UIView] = []
         if let place = store.visiblePlaces.first(where: { $0.id == placeID }),
            let publisherID = guidePublisherID(place: place, offer: offer, store: store) {
@@ -566,14 +573,16 @@ final class PlaceController: TravelScreen {
         if mine {
             views.append(text("Status: " + offer.string("status").capitalized, 14, color: Palette.muted))
         }
-        let priceLabel = price == 0 ? "Free" : (store.payments.hasGuideAccess(to: offer) ? "Unlocked" : "\(price) coins")
+        let hasAccess = price == 0 || store.payments.hasGuideAccess(to: offer)
+        let priceLabel = price == 0 ? "Free" : (hasAccess ? "Unlocked" : "\(price) coins")
         views.append(text(priceLabel, 14, color: Palette.teal))
-        if let guide = guide ?? store.payments.localGuideContent(for: offer) {
-            views += guideContent(guide)
+        if hasAccess,
+           let readableGuide = guide ?? (store.isAuthenticated ? store.payments.localGuideContent(for: offer) : nil) {
+            views += guideContent(readableGuide)
         } else {
             views.append(text(offer.string("title"), 24, display: true))
             views.append(text(offer.string("preview"), 16))
-            if price > 0 && !store.payments.hasGuideAccess(to: offer) && !mine {
+            if price > 0 && !hasAccess && !mine {
                 views.append(action("Unlock for \(price) coins", icon: "icon-wallet") { [weak self] in
                     guard let self else { return }
                     self.openPlaceGuide(self.placeID, store: self.store, guideID: guideID) { [weak self] in
@@ -615,6 +624,7 @@ final class PlaceController: TravelScreen {
     }
 
     private func showGuideSafety(guideID: String, author: String) {
+        guard requireAccount() else { return }
         let dialog = TravelDialogController(title: "Guide safety", message: "Report this guide or block its author.", choices: [
             ("Report guide", false, { [weak self] in
                 guard let self else { return }
@@ -634,6 +644,7 @@ final class PlaceController: TravelScreen {
     }
 
     private func hideGuide() {
+        guard requireAccount() else { return }
         confirm("Hide this guide?", message: "It will be hidden from your map, guide list and saved guides. You can restore it in Settings.", actionTitle: "Hide guide") { [weak self] in
             guard let self else { return }
             self.run {
@@ -872,7 +883,11 @@ func destinationGuideCover(_ place: Record, store: TravelStore, height: CGFloat,
 extension TravelNoticeScreen {
     func openPlaceGuide(_ placeID: String, store: TravelStore, guideID: String? = nil,
                         onUnlocked: (() -> Void)? = nil) {
-        guard presentedViewController == nil, store.isAuthenticated else { return }
+        guard presentedViewController == nil else { return }
+        if !store.isAuthenticated {
+            openPublicPlaceGuide(placeID, store: store, guideID: guideID, onUnlocked: onUnlocked)
+            return
+        }
         let accountID = store.userID
         let showGuide: (Record) -> Void = { [weak self] offer in
             guard let self, store.isAuthenticated, store.userID == accountID,
@@ -891,7 +906,9 @@ extension TravelNoticeScreen {
                   let offer = destinationGuideOffer(placeID, store: store, guideID: guideID) else {
                 throw GuideAccessError.message("This guide is unavailable.")
             }
-            let price = offer.int("price_coins")
+            guard let price = offer.nonnegativeCount("price_coins") else {
+                throw GuideAccessError.message("The guide price is unavailable. Please try again.")
+            }
             if store.payments.hasGuideAccess(to: offer) {
                 try await store.refresh()
                 showGuide(offer)
@@ -919,6 +936,48 @@ extension TravelNoticeScreen {
                 })
             ])
             self.present(dialog, animated: true)
+        }
+    }
+
+    private func openPublicPlaceGuide(_ placeID: String, store: TravelStore, guideID: String?,
+                                      onUnlocked: (() -> Void)?) {
+        let selected = destinationGuideOffer(placeID, store: store, guideID: guideID)
+        let selectedID = guideID ?? selected?.string("guide_id")
+
+        func requestSignIn(for paidID: String) {
+            _ = requireAccount(store: store, message: "Sign in to read a guide you own or unlock it with coins.") { [weak self] in
+                self?.openPlaceGuide(placeID, store: store, guideID: paidID, onUnlocked: onUnlocked)
+            }
+        }
+
+        if let selected, let price = selected.nonnegativeCount("price_coins"), price > 0 {
+            requestSignIn(for: selected.string("guide_id"))
+            return
+        }
+        // Recheck a free or unpriced card before opening it. Prices can change while browsing.
+        performGuideRequest(store: store) {
+            try await store.refresh()
+            guard !store.isAuthenticated, self.navigationController?.topViewController === self,
+                  self.presentedViewController == nil else { return }
+            guard store.visiblePlaces.contains(where: { $0.id == placeID }) else {
+                throw GuideAccessError.message("This destination is unavailable.")
+            }
+            let offer = destinationGuideOffer(placeID, store: store, guideID: selectedID)
+            guard selectedID == nil || offer != nil else { throw GuideAccessError.message("This guide is unavailable.") }
+            if let offer {
+                guard let price = offer.nonnegativeCount("price_coins") else {
+                    throw GuideAccessError.message("The guide price is unavailable. Please try again.")
+                }
+                if price > 0 {
+                    requestSignIn(for: offer.string("guide_id"))
+                    return
+                }
+            }
+            if let onUnlocked { onUnlocked() }
+            else {
+                self.navigationController?.pushViewController(
+                    PlaceController(store: store, placeID: placeID, preferredGuideID: offer?.string("guide_id")), animated: true)
+            }
         }
     }
 

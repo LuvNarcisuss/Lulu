@@ -15,7 +15,8 @@ final class TravelStore: ObservableObject {
     private(set) var balance = 0
     private(set) var hasCoinState = false
     private(set) var coinActivity: [Record] = []
-    private(set) var guideOffers: [Record] = []
+    private var accountGuideOffers: [Record] = []
+    var guideOffers: [Record] { isAuthenticated ? accountGuideOffers : publicCatalog.records("offers") }
     private(set) var sandboxGuides: [Record] = []
     private(set) lazy var payments = PaymentCatalogAdapter(store: self)
     private var coinStateRequest = UUID()
@@ -25,6 +26,12 @@ final class TravelStore: ObservableObject {
     private var guideVisibilityVersion = UUID()
     private var workLikeCounts: [String: [String: Int]] = [:]
     private var snapshot = Record()
+    private var publicCatalog = Record()
+    private var publicClipCounts: [String: Record] = [:]
+    private var publicGuideCounts: [String: Record] = [:]
+    private(set) var publicProfileCounts: [String: Record] = [:]
+    private var publicCatalogRequest = UUID()
+    private var publicCatalogError: String?
     private var generation = UUID()
     private var snapshotRequest = UUID()
     private var writeTail: Task<Void, Never>?
@@ -34,6 +41,11 @@ final class TravelStore: ObservableObject {
     private var realtimeTasks: [Task<Void, Never>] = []
     private var refreshTask: Task<Void, Never>?
     private let client: SupabaseClient
+    // This client never signs in. Published uploads use only the public Storage policy.
+    private lazy var publicMediaClient = SupabaseClient(
+        supabaseURL: BackendConfiguration.projectURL, supabaseKey: BackendConfiguration.publishableKey,
+        options: .init(auth: .init(storage: EmailSessionStorage(), autoRefreshToken: false))
+    )
     private let companyStorage = GuestCredentialStorage(service: "lulu.company.auth")
     private let previousStorage = GuestCredentialStorage(service: "supabase.gotrue.swift")
     private static let guestSessionKey = "travel-auth-ziryoihosvlqnbvfdvbw"
@@ -59,19 +71,29 @@ final class TravelStore: ObservableObject {
         )
     }
 
-    func rows(_ key: String) -> [Record] { snapshot.records(key) }
+    func rows(_ key: String) -> [Record] { (isAuthenticated ? snapshot : publicCatalog).records(key) }
+    var hasLoadedCatalog: Bool { isAuthenticated || publicCatalog.values["clips"] != nil }
 
     func contentLikeCount(kind: String, id: String) -> Int? {
-        workLikeCounts[kind]?[id]
+        if isAuthenticated { return workLikeCounts[kind]?[id] }
+        switch kind {
+        case "clips": return publicClipCounts[id]?.nonnegativeCount("likes")
+        case "guides": return publicGuideCounts[id]?.nonnegativeCount("likes")
+        default: return nil
+        }
+    }
+
+    func clipCommentCount(for id: String) -> Int? {
+        if isAuthenticated { return visibleComments(for: id).count }
+        return publicClipCounts[id]?.nonnegativeCount("comments")
     }
 
     private func indexWorkLikes(_ statistics: Record?) -> [String: [String: Int]] {
         var counts: [String: [String: Int]] = [:]
         for kind in ["clips", "guides"] {
             for item in statistics?.records(kind) ?? [] {
-                guard !item.id.isEmpty, case .number(let value) = item["likes"],
-                      value.isFinite, value >= 0, value < Double(Int.max), value.rounded() == value else { continue }
-                counts[kind, default: [:]][item.id] = Int(value)
+                guard !item.id.isEmpty, let likes = item.nonnegativeCount("likes") else { continue }
+                counts[kind, default: [:]][item.id] = likes
             }
         }
         return counts
@@ -178,6 +200,8 @@ final class TravelStore: ObservableObject {
             try? await guestClient.auth.signOut(scope: .local)
         }
         isAuthenticated = true
+        lastRefreshError = nil
+        revision += 1
         payments.recoverUnfinished()
         Task { [weak self] in try? await self?.refreshCoinState() }
         await startRealtime()
@@ -229,8 +253,51 @@ final class TravelStore: ObservableObject {
     }
 
     func refresh() async throws {
-        guard isAuthenticated else { throw StoreFailure.authenticationRequired }
-        try await loadSnapshot(generation: generation)
+        if isAuthenticated {
+            try await loadSnapshot(generation: generation)
+        } else {
+            try await loadPublicCatalog()
+        }
+    }
+
+    private func loadPublicCatalog() async throws {
+        let requestID = UUID()
+        publicCatalogRequest = requestID
+        do {
+            let result = try await sendRequest(path: "rest/v1/rpc/travel_public_catalog", body: [:], accessToken: nil)
+            guard publicCatalogRequest == requestID, !Task.isCancelled else { throw CancellationError() }
+            var catalog = Record()
+            for key in ["clips", "places", "guides", "offers", "profiles"] {
+                guard case .array(let items) = result[key], items.allSatisfy({ if case .object = $0 { return true }; return false }) else {
+                    throw StoreFailure.message("The travel catalog could not be loaded. Please try again.")
+                }
+                catalog[key] = .array(items)
+            }
+            publicCatalog = catalog
+            // Counts refresh independently of the film records used to preserve playback.
+            func countsByID(_ key: String) -> [String: Record] {
+                Dictionary(result.records(key).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            }
+            publicClipCounts = countsByID("clip_counts")
+            publicGuideCounts = countsByID("guide_counts")
+            publicProfileCounts = countsByID("profile_counts")
+            publicCatalogError = nil
+            if !isAuthenticated {
+                lastRefreshError = nil
+                revision += 1
+            }
+        } catch {
+            guard publicCatalogRequest == requestID, !Task.isCancelled,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else {
+                throw CancellationError()
+            }
+            publicCatalogError = error.localizedDescription
+            if !isAuthenticated {
+                lastRefreshError = publicCatalogError
+                revision += 1
+            }
+            throw error
+        }
     }
 
     func profileStatistics(_ profileID: String) async throws -> Record {
@@ -340,7 +407,7 @@ final class TravelStore: ObservableObject {
         }
         balance = Int(total)
         coinActivity = result.records("activity")
-        guideOffers = result.records("offers")
+        accountGuideOffers = result.records("offers")
         sandboxGuides = sandbox ? result.records("guides") : []
         hasCoinState = true
         revision += 1
@@ -383,7 +450,7 @@ final class TravelStore: ObservableObject {
         hasCoinState = false
         balance = 0
         coinActivity.removeAll()
-        guideOffers.removeAll()
+        accountGuideOffers.removeAll()
         sandboxGuides.removeAll()
     }
 
@@ -423,8 +490,9 @@ final class TravelStore: ObservableObject {
         if parts[0] == "catalog" || parts[0] == "legal" {
             return try client.storage.from(parts[0]).getPublicURL(path: parts[1])
         }
-        guard parts[0] == "uploads", isAuthenticated else { throw StoreFailure.authenticationRequired }
-        return try await client.storage.from("uploads").createSignedURL(path: parts[1], expiresIn: 3600)
+        guard parts[0] == "uploads" else { throw StoreFailure.message("This media reference is invalid.") }
+        let mediaClient = isAuthenticated ? client : publicMediaClient
+        return try await mediaClient.storage.from("uploads").createSignedURL(path: parts[1], expiresIn: 3600)
     }
 
     func signOut() async throws {
@@ -493,8 +561,10 @@ final class TravelStore: ObservableObject {
                   !(error is CancellationError), (error as? URLError)?.code != .cancelled else {
                 throw CancellationError()
             }
-            lastRefreshError = error.localizedDescription
-            revision += 1
+            if isAuthenticated {
+                lastRefreshError = error.localizedDescription
+                revision += 1
+            }
             throw error
         }
     }
@@ -519,11 +589,15 @@ final class TravelStore: ObservableObject {
 
     private func request(path: String, body: [String: JSONValue], optionalRead: Bool = false, timeout: TimeInterval = 30, using source: SupabaseClient? = nil) async throws -> Record {
         let session = try await (source ?? client).auth.session
+        return try await sendRequest(path: path, body: body, accessToken: session.accessToken, optionalRead: optionalRead, timeout: timeout)
+    }
+
+    private func sendRequest(path: String, body: [String: JSONValue], accessToken: String?, optionalRead: Bool = false, timeout: TimeInterval = 30) async throws -> Record {
         var request = URLRequest(url: BackendConfiguration.projectURL.appendingPathComponent(path))
         request.httpMethod = "POST"
         request.timeoutInterval = optionalRead ? 5 : timeout
         request.setValue(BackendConfiguration.publishableKey, forHTTPHeaderField: "apikey")
-        request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        if let accessToken { request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization") }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
         let data: Data
@@ -606,8 +680,6 @@ final class TravelStore: ObservableObject {
 
     private func clearIdentity() async {
         generation = UUID()
-        await stopRealtime()
-        isAuthenticated = false
         userID = ""
         profile = Record()
         workLikeCounts.removeAll()
@@ -617,9 +689,11 @@ final class TravelStore: ObservableObject {
         guideVisibilityVersion = UUID()
         resetCoinState()
         payments.reset()
-        lastRefreshError = nil
+        lastRefreshError = publicCatalogError
         realtimeError = nil
+        isAuthenticated = false
         revision += 1
+        await stopRealtime()
     }
 }
 

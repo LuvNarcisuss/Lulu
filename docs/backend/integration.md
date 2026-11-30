@@ -2,9 +2,19 @@
 
 The active backend is now the [company project](company-cutover.md). The deployment details and service checks below describe the original 139 project.
 
-Lulu uses email and password entry on the company project as of November 26. See [Email and password sign-in](sign-in.md) for the current flow and hosted settings. The guest authentication checks below describe the previous release.
+Lulu uses email and password on the company project for member features. Public discovery uses a separate read-only catalog. See [Email and password sign-in](sign-in.md) for the current flow and hosted settings. The guest authentication checks below describe the previous release.
 
 Status: stage A deployed and finite backend verification passed for the implemented application data, media and IM paths. Account-deletion deployment requires explicit owner approval. The owner subsequently approved cleanup of the three isolated Auth verification identities, which were removed through the official dashboard. Application build and device acceptance are not authorized and have not been performed. This is not a claim that every stage A release prerequisite is complete.
+
+## Public browsing on the company project
+
+On November 30, 2026, the company project deployed `public_browsing`. With only the publishable key and no user session, the public RPC returned 14 films, 12 destinations, five public publisher profiles and 12 guide previews. Eight free guide bodies were available. The four paid offers returned previews only. Byte-range requests for a film, its cover and a destination photograph returned HTTP 206 with the expected media types. Requests to the member snapshot and wallet RPCs without a session returned HTTP 401. Database grants also deny member action execution to the unauthenticated role.
+
+The November 30 `public_clip_counts` migration adds per-film like and comment totals to the same catalog response. A publishable-key-only HTTP request returned totals for all 14 films. All totals matched the source records and existing editorial like baselines. At verification, Clouds Above Westminster had 17 display likes (17 illustrative baseline and zero recorded likes) and two published editorial comments. The public statistics contain only the film ID and both totals.
+
+The November 30 `public_profile_counts` migration adds relationship totals for public publishers and display likes for published guides. A request with only the publishable key returned counts for five public profiles, 14 films and 12 guides. All public relationship and guide totals matched their source records and existing editorial baselines. Window Seat Journal had 47 display likes across its three films, zero following and zero followers. The films displayed 17, 20 and 10 likes and two comments each.
+
+Mobile acceptance remains pending. On a fresh install, tap Welcome to Lulu. With both fields empty and the agreement unchecked, tap Continue as a guest below Sign up. Play a film, check its counts, then open the publisher and compare the profile total with its published works. Open a free map destination and read its guide. Select the 220-coin Moraine Lake, Banff card while signed out. Cancel sign-in and verify the Explore list remains visible. Repeat from the map and publisher grid. Completing sign-in should check the selected guide’s current entitlement and price before opening or offering payment. Tap Save, Comments or Chats and cancel the prompt. Repeat from the sign-in form using Cancel, then Continue as a guest. Each choice should return to the same public page without performing the pending action. Complete sign-in from a private tab to open it, then sign out and confirm that private records are cleared.
 
 ## Dedicated project
 

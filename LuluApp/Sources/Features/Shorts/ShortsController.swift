@@ -38,7 +38,11 @@ final class ShortsSearchController: TravelScreen {
             self?.renderGallery()
         }, for: .editingChanged)
         content.addArrangedSubview(field)
-        content.addArrangedSubview(chips(["All places", "Europe", "North America", "Saved"], selected: region) { [weak self] value in self?.region = value; self?.render() })
+        content.addArrangedSubview(chips(["All places", "Europe", "North America", "Saved"], selected: region) { [weak self] value in
+            guard let self, value != "Saved" || self.requireAccount() else { return }
+            self.region = value
+            self.render()
+        })
         content.addArrangedSubview(gallery)
         renderGallery()
     }

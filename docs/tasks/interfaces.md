@@ -32,7 +32,9 @@ This contract is binding across independent feature work. Contact the coordinato
 
 Only the current snapshot request can publish a refresh failure. A cancelled or superseded refresh throws `CancellationError` so callers can end their loading state silently. A successful refresh clears the previous failure.
 
-Snapshot keys: `clips`, `places`, `guides`, `profiles`, `likes`, `saved_clips`, `saved_places`, `comments`, `follows`, `blocks`, `reports`, `journeys`, `conversations`, `messages`, `chat_preferences`, `submissions`, `wallet_activity`.
+Signed-out refresh calls `travel_public_catalog` with the company publishable key and no account token. It supplies public clips, places, guides, offers, publisher profiles and a separate `clip_counts` array keyed by film ID. Each count has `likes` (recorded likes plus the approved editorial baseline, when present) and `comments` (persisted notes, including replies). With a member session, the comment count follows the visible thread and respects personal reports and blocks. The same catalog returns `profile_counts` for public publishers (following and followers) and `guide_counts` for published guide IDs (display likes). The public profile sums the likes on all its published films and guides, independent of the selected tab. The member snapshot and wallet remain available only after sign-in. Cancelling an account prompt leaves the active public navigation stack in place.
+
+Member snapshot keys: `clips`, `places`, `guides`, `profiles`, `likes`, `saved_clips`, `saved_places`, `comments`, `follows`, `blocks`, `reports`, `journeys`, `conversations`, `messages`, `chat_preferences`, `submissions`, `wallet_activity`.
 
 ## Record fields
 

@@ -183,12 +183,28 @@ import Combine
     RemoteImageView(path: path, store: store, height: height, radius: radius)
 }
 
+extension Notification.Name {
+    static let travelAccountRequested = Notification.Name("travelAccountRequested")
+}
+
 @MainActor class TravelNoticeScreen: UIViewController {
     private var pendingNotices: [UIAlertController] = []
     private var currentProblems: [String: String] = [:]
     private weak var activeNotice: UIAlertController?
     private var appeared = false
     private var noticeScheduled = false
+
+    func requireAccount(store: TravelStore, message: String = "Sign in with your email and password to use this feature.",
+                        afterSignIn: (() -> Void)? = nil) -> Bool {
+        guard !store.isAuthenticated else { return true }
+        notice(message, title: "Sign in to Lulu",
+               recovery: ("Sign in", { [weak self] in
+                   guard let self else { return }
+                   let info: [AnyHashable: Any]? = afterSignIn.map { ["afterSignIn": $0] }
+                   NotificationCenter.default.post(name: .travelAccountRequested, object: self, userInfo: info)
+               }))
+        return false
+    }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
@@ -348,6 +364,7 @@ import Combine
     override func viewWillDisappear(_ animated: Bool) { super.viewWillDisappear(animated); visible = false }
     func render() { content.arrangedSubviews.forEach { $0.removeFromSuperview() } }
     func push(_ controller: UIViewController) { navigationController?.pushViewController(controller, animated: true) }
+    func requireAccount() -> Bool { requireAccount(store: store) }
     func run(_ work: @escaping () async throws -> Void) {
         guard !running else { return }
         running = true
@@ -444,9 +461,9 @@ private extension UIView {
             background.leadingAnchor.constraint(equalTo: leadingAnchor), background.trailingAnchor.constraint(equalTo: trailingAnchor), background.topAnchor.constraint(equalTo: topAnchor), background.bottomAnchor.constraint(equalTo: bottomAnchor),
             message.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24), message.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24), message.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
-        observation = store.$lastRefreshError.combineLatest(store.$isAuthenticated).receive(on: RunLoop.main).sink { [weak self, weak owner] error, authenticated in
-            let failed = error != nil && authenticated
-            owner?.updateProblem(authenticated ? error : nil, for: "snapshot")
+        observation = store.$lastRefreshError.receive(on: RunLoop.main).sink { [weak self, weak owner] error in
+            let failed = error != nil
+            owner?.updateProblem(error, for: "snapshot")
             self?.isHidden = !failed
             self?.onVisibilityChange?(failed)
         }

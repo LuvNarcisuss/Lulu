@@ -47,6 +47,10 @@ struct Record: Codable, Equatable, Identifiable {
         return result.isEmpty ? fallback : result
     }
     func number(_ key: String) -> Double { self[key].number }
+    func nonnegativeCount(_ key: String) -> Int? {
+        guard case .number(let value) = self[key], value >= 0 else { return nil }
+        return Int(exactly: value)
+    }
     func int(_ key: String) -> Int {
         let value = number(key)
         guard value.isFinite, value >= Double(Int.min), value < Double(Int.max) else { return 0 }

@@ -92,6 +92,9 @@ final class AppleSandboxUITests: XCTestCase {
     }
 
     private func openProfileAfterOwnerSignIn(_ app: XCUIApplication) throws {
+        let welcome = app.buttons["welcome.continue"]
+        XCTAssertTrue(welcome.waitForExistence(timeout: 15))
+        welcome.tap()
         let profile = app.buttons["Me"]
         guard profile.waitForExistence(timeout: 120) else {
             throw NSError(domain: "LuluAppleSandboxUITests", code: 1, userInfo: [

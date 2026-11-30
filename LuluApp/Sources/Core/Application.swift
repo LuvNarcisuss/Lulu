@@ -41,7 +41,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 @MainActor final class TravelCoordinator {
     private let window: UIWindow
     private let store: TravelStore
-    private var observation: AnyCancellable?
+    private var observations = Set<AnyCancellable>()
     private var pendingFriendID: String?
     init(window: UIWindow, store: TravelStore) {
         self.window = window
@@ -50,25 +50,88 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func start() {
         LaunchServices.shared.start()
         configureAppearance()
-        window.rootViewController = WelcomeController { [weak self] in self?.showSignIn() }
-        observation = store.$isAuthenticated.removeDuplicates().dropFirst().sink { [weak self] authenticated in
-            if !authenticated { self?.showSignIn() }
-        }
+        window.rootViewController = WelcomeController { [weak self] in self?.showEntry() }
+        store.$isAuthenticated.removeDuplicates().dropFirst().receive(on: RunLoop.main)
+            .sink { [weak self] authenticated in
+                if !authenticated { self?.showBrowsing() }
+            }.store(in: &observations)
+        NotificationCenter.default.publisher(for: .travelAccountRequested)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] notification in
+                guard let source = notification.object as? UIViewController else { return }
+                let completion = notification.userInfo?["afterSignIn"] as? () -> Void
+                self?.showSignIn(from: source, afterSignIn: completion)
+            }.store(in: &observations)
     }
-    private func showSignIn() {
+    private func showEntry() {
         let entry = EntryController(store: store)
-        entry.onEntry = { [weak self] in
+        entry.onSignIn = { [weak self] in self?.showBrowsing() }
+        entry.onContinueAsGuest = { [weak self] in
             guard let self else { return }
-            let tabs = TravelTabController(store: self.store)
-            self.window.rootViewController = tabs
-            if let friendID = self.pendingFriendID { self.pendingFriendID = nil; tabs.loadViewIfNeeded(); tabs.openFriend(friendID) }
+            self.pendingFriendID = nil
+            self.showBrowsing()
         }
         window.rootViewController = UINavigationController(rootViewController: entry)
     }
+    private func showBrowsing() {
+        let tabs = TravelTabController(store: store)
+        tabs.onFirstAppearance = { [weak self] in self?.openPendingFriend() }
+        window.rootViewController = tabs
+        Task {
+            guard !store.isAuthenticated else { return }
+            // Refresh publishes any read error to the visible catalog's retry overlay.
+            try? await store.refresh()
+        }
+    }
+    private func showSignIn(from source: UIViewController, afterSignIn: (() -> Void)? = nil) {
+        guard !store.isAuthenticated, source.viewIfLoaded?.window === window else { return }
+        var presented = window.rootViewController
+        while let next = presented?.presentedViewController { presented = next }
+        if let alert = presented as? UIAlertController {
+            // The action handler can run before UIKit starts dismissing its account prompt.
+            let resume = { [weak self, weak source] in
+                guard let source else { return }
+                self?.showSignIn(from: source, afterSignIn: afterSignIn)
+            }
+            if alert.isBeingDismissed, let transition = alert.transitionCoordinator,
+               transition.animate(alongsideTransition: nil, completion: { _ in
+                   DispatchQueue.main.async(execute: resume)
+               }) { return }
+            if alert.isBeingDismissed || alert.title == "Sign in to Lulu" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: resume)
+            }
+            return
+        }
+        var ancestor: UIViewController? = source
+        while let current = ancestor, current !== presented { ancestor = current.parent }
+        guard ancestor != nil else { return }
+        let entry = EntryController(store: store)
+        let navigation = UINavigationController(rootViewController: entry)
+        navigation.modalPresentationStyle = .fullScreen
+        entry.onSignIn = { [weak navigation] in
+            navigation?.dismiss(animated: true, completion: afterSignIn)
+        }
+        let returnToBrowsing: () -> Void = { [weak navigation] in navigation?.dismiss(animated: true) }
+        entry.onContinueAsGuest = returnToBrowsing
+        entry.navigationItem.leftBarButtonItem = UIBarButtonItem(primaryAction: UIAction(title: "Cancel") { _ in
+            returnToBrowsing()
+        })
+        source.present(navigation, animated: true)
+    }
     func open(_ url: URL) {
         guard let memberID = TravelFriendCode.memberID(from: url.absoluteString) else { return }
-        if let tabs = window.rootViewController as? TravelTabController { tabs.openFriend(memberID) }
-        else { pendingFriendID = memberID }
+        pendingFriendID = memberID
+        openPendingFriend()
+    }
+    private func openPendingFriend() {
+        guard let memberID = pendingFriendID, let tabs = window.rootViewController as? TravelTabController,
+              let source = tabs.visibleScreen, source.viewIfLoaded?.window === window else { return }
+        pendingFriendID = nil
+        if store.isAuthenticated {
+            tabs.openFriend(memberID)
+        } else {
+            showSignIn(from: source) { [weak tabs] in tabs?.openFriend(memberID) }
+        }
     }
     private func configureAppearance() {
         let appearance = UINavigationBarAppearance()
@@ -132,7 +195,8 @@ private final class WelcomeController: UIViewController {
 }
 
 final class EntryController: TravelScreen, UITextViewDelegate, UITextFieldDelegate {
-    var onEntry: (() -> Void)?
+    var onSignIn: (() -> Void)?
+    var onContinueAsGuest: (() -> Void)?
     private let artwork = UIImageView(image: UIImage(named: "background-welcome"))
     private let emailField = input("Email address")
     private let passwordField = input("Password")
@@ -192,6 +256,7 @@ final class EntryController: TravelScreen, UITextViewDelegate, UITextFieldDelega
 
     override func render() {
         super.render()
+        navigationItem.leftBarButtonItem?.isEnabled = !signingIn
         content.addArrangedSubview(artwork)
         let heading = text(registering ? "Create your account" : "Sign in to Lulu", 32, display: true)
         heading.accessibilityTraits = .header
@@ -210,42 +275,50 @@ final class EntryController: TravelScreen, UITextViewDelegate, UITextFieldDelega
         submit.configuration?.showsActivityIndicator = signingIn
         submit.isEnabled = !signingIn
         content.addArrangedSubview(submit)
-        content.addArrangedSubview(accountSwitchRow())
+        let switchAccount = promptRow(
+            registering ? "Have an account?" : "Don’t have an account?",
+            linkTitle: registering ? "Sign in" : "Sign up",
+            identifier: "entry.switchMode"
+        ) { [weak self] in
+            guard let self else { return }
+            self.changeMode(registering: !self.registering)
+        }
+        content.addArrangedSubview(switchAccount)
+        if !registering {
+            let guest = promptRow("Just browsing?", linkTitle: "Continue as a guest", identifier: "entry.guest") { [weak self] in
+                self?.onContinueAsGuest?()
+            }
+            content.addArrangedSubview(guest)
+        }
     }
 
-    private func accountSwitchRow() -> UIStackView {
-        let prompt = text(registering ? "Have an account?" : "Don’t have an account?", 15, color: Palette.muted)
-        let title = registering ? "Sign in" : "Sign up"
+    private func promptRow(_ message: String, linkTitle: String, identifier: String,
+                           onTap: @escaping () -> Void) -> UIStackView {
+        let prompt = text(message, 15, color: Palette.muted)
         let link = UIButton(type: .system)
         link.tintColor = Palette.teal
         link.titleLabel?.font = FontBook.font(15)
         link.titleLabel?.adjustsFontForContentSizeCategory = true
-        link.setAttributedTitle(NSAttributedString(string: title, attributes: [
+        link.titleLabel?.numberOfLines = 0
+        link.titleLabel?.lineBreakMode = .byWordWrapping
+        link.setAttributedTitle(NSAttributedString(string: linkTitle, attributes: [
             .underlineStyle: NSUnderlineStyle.single.rawValue
         ]), for: .normal)
-        link.accessibilityLabel = title
-        link.accessibilityIdentifier = "entry.switchMode"
+        link.accessibilityLabel = linkTitle
+        link.accessibilityIdentifier = identifier
         link.isEnabled = !signingIn
-        link.setContentCompressionResistancePriority(.required, for: .horizontal)
+        link.setContentCompressionResistancePriority(UILayoutPriority(751), for: .horizontal)
         NSLayoutConstraint.activate([
             link.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
             link.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
         ])
-        link.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            self.changeMode(registering: !self.registering)
-        }, for: .touchUpInside)
+        link.addAction(UIAction { _ in onTap() }, for: .touchUpInside)
 
         let row = line([prompt, link], spacing: 4)
         let container = column([row])
         container.alignment = .center
         row.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor).isActive = true
         return container
-    }
-
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        navigationController?.setNavigationBarHidden(true, animated: animated)
     }
 
     private func changeMode(registering: Bool) {
@@ -299,7 +372,7 @@ final class EntryController: TravelScreen, UITextViewDelegate, UITextFieldDelega
                 } else {
                     try await store.signIn(email: accountEmail, password: password)
                     passwordField.text = ""
-                    if store.isAuthenticated { onEntry?() }
+                    if store.isAuthenticated { onSignIn?() }
                 }
             } catch {
                 signingIn = false
@@ -435,12 +508,17 @@ private final class RegistrationSuccessDialog: UIViewController {
 }
 
 final class TravelTabController: UIViewController, UINavigationControllerDelegate {
+    var onFirstAppearance: (() -> Void)?
     private let store: TravelStore
     private var controllers: [UINavigationController] = []
     private let dock = UIStackView()
     private var buttons: [UIButton] = []
     private var current = -1
     private var hasAppeared = false
+    var visibleScreen: UIViewController? {
+        guard controllers.indices.contains(current) else { return nil }
+        return controllers[current].topViewController
+    }
     init(store: TravelStore) { self.store = store; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func viewDidLoad() {
@@ -494,6 +572,9 @@ final class TravelTabController: UIViewController, UINavigationControllerDelegat
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         hasAppeared = true
+        let callback = onFirstAppearance
+        onFirstAppearance = nil
+        callback?()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -503,6 +584,12 @@ final class TravelTabController: UIViewController, UINavigationControllerDelegat
 
     private func select(_ index: Int) {
         guard index != current else { return }
+        if index >= 2 && !store.isAuthenticated {
+            _ = (visibleScreen as? TravelNoticeScreen)?.requireAccount(store: store) { [weak self] in
+                self?.select(index)
+            }
+            return
+        }
         if current >= 0 {
             let old = controllers[current]
             old.willMove(toParent: nil)

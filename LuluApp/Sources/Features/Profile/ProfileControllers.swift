@@ -16,7 +16,7 @@ private struct PublishedProfileWorks {
     }
 
     func receivedLikes(in store: TravelStore) -> Int? {
-        guard store.hasCoinState else { return nil }
+        guard store.isAuthenticated ? store.hasCoinState : store.hasLoadedCatalog else { return nil }
         var total = 0
         for (kind, ids) in [("clips", clips.map(\.id)), ("guides", guides.map { $0.offer.string("guide_id") })] {
             for id in ids {
@@ -208,11 +208,12 @@ final class PublicProfileController: TravelScreen {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        guard store.isAuthenticated else { return }
         Task { [weak self] in await self?.loadStatistics() }
     }
 
     private func loadStatistics() async {
-        guard !loadingStatistics else { return }
+        guard store.isAuthenticated, !loadingStatistics else { return }
         loadingStatistics = true
         defer { loadingStatistics = false }
         do {
@@ -250,35 +251,7 @@ final class PublicProfileController: TravelScreen {
 
         let works = PublishedProfileWorks(profileID: profileID, store: store)
         let blocked = isBlocked(profileID, store: store)
-        let likes = blocked ? nil : works.receivedLikes(in: store)
-        let metrics = line([], spacing: 4)
-        metrics.distribution = .fillEqually
-        for (label, count) in [("Likes", likes), ("Following", statistics?.int("following")), ("Followers", statistics?.int("followers"))] {
-            let value = text(count?.formatted() ?? "—", 28, display: true)
-            let caption = text(label, 12, color: Palette.muted)
-            value.textAlignment = .center; caption.textAlignment = .center
-            let item = column([value, caption], spacing: 4)
-            item.isAccessibilityElement = true
-            item.accessibilityLabel = label
-            item.accessibilityValue = count?.formatted() ?? "Unavailable"
-            if label == "Likes" { item.accessibilityHint = "Received on published shorts and guides" }
-            metrics.addArrangedSubview(item)
-        }
-        content.addArrangedSubview(metrics)
-        let needsWorkCounts = !blocked && likes == nil
-        if statisticsFailed || needsWorkCounts {
-            content.addArrangedSubview(action("Retry statistics", filled: false) { [weak self] in
-                guard let self else { return }
-                self.updateProblem(nil, for: "statistics")
-                self.run {
-                    if needsWorkCounts {
-                        try await self.store.refresh()
-                        try await self.store.refreshCoinState()
-                    }
-                    await self.loadStatistics()
-                }
-            })
-        }
+        addStatistics(works: works, blocked: blocked)
         if profileID != store.userID { addRelationshipActions(profile) }
         else { navigationItem.rightBarButtonItem = nil }
 
@@ -329,7 +302,8 @@ final class PublicProfileController: TravelScreen {
                     photo.topAnchor.constraint(equalTo: cover.topAnchor),
                     photo.bottomAnchor.constraint(equalTo: cover.bottomAnchor)
                 ])
-                attachWorkCaption(to: cover, likes: store.contentLikeCount(kind: "clips", id: clip.id))
+                attachWorkCaption(to: cover, likes: store.contentLikeCount(kind: "clips", id: clip.id),
+                                  comments: store.clipCommentCount(for: clip.id))
                 cover.addAction(UIAction { _ in open() }, for: .touchUpInside)
                 return cover
             }
@@ -341,7 +315,7 @@ final class PublicProfileController: TravelScreen {
         let guides = works.guides.filter { guide in
             !blocked && !reported.contains(guide.offer.string("guide_id")) && !store.hiddenPlaceIDs.contains(guide.place.id)
         }
-        if !store.hasCoinState {
+        if store.isAuthenticated && !store.hasCoinState {
             content.addArrangedSubview(action("Load guides", icon: "icon-refresh", filled: false) { [weak self] in
                 guard let self else { return }; self.run { try await self.store.refreshCoinState() }
             })
@@ -358,6 +332,46 @@ final class PublicProfileController: TravelScreen {
         })
     }
 
+    private func addStatistics(works: PublishedProfileWorks, blocked: Bool) {
+        let likes = blocked ? nil : works.receivedLikes(in: store)
+        let relationships = store.isAuthenticated ? statistics : store.publicProfileCounts[profileID]
+        let following = relationships?.nonnegativeCount("following")
+        let followers = relationships?.nonnegativeCount("followers")
+        let metrics = line([], spacing: 4)
+        metrics.distribution = .fillEqually
+        for (label, count) in [("Likes", likes), ("Following", following), ("Followers", followers)] {
+            let value = text(count?.formatted() ?? "—", 28, display: true)
+            let caption = text(label, 12, color: Palette.muted)
+            value.textAlignment = .center; caption.textAlignment = .center
+            let item = column([value, caption], spacing: 4)
+            item.isAccessibilityElement = true
+            item.accessibilityLabel = label
+            item.accessibilityValue = count?.formatted() ?? "Unavailable"
+            if label == "Likes" { item.accessibilityHint = "Received on published shorts and guides" }
+            metrics.addArrangedSubview(item)
+        }
+        content.addArrangedSubview(metrics)
+        let needsWorkCounts = !blocked && likes == nil
+        let needsRelationships = store.isAuthenticated ? statisticsFailed : (following == nil || followers == nil)
+        if needsRelationships || needsWorkCounts {
+            content.addArrangedSubview(action("Retry statistics", filled: false) { [weak self] in
+                guard let self else { return }
+                self.updateProblem(nil, for: "statistics")
+                self.run {
+                    guard self.store.isAuthenticated else {
+                        try await self.store.refresh()
+                        return
+                    }
+                    if needsWorkCounts {
+                        try await self.store.refresh()
+                        try await self.store.refreshCoinState()
+                    }
+                    await self.loadStatistics()
+                }
+            })
+        }
+    }
+
     private func appendGrid(_ tiles: [UIView]) {
         let columns = traitCollection.preferredContentSizeCategory.isAccessibilityCategory ? 1 : 2
         for start in stride(from: 0, to: tiles.count, by: columns) {
@@ -370,12 +384,13 @@ final class PublicProfileController: TravelScreen {
 
     private func addRelationshipActions(_ profile: Record) {
         navigationItem.rightBarButtonItem = UIBarButtonItem(customView: iconButton("icon-report", label: "Report profile") { [weak self] in
-            guard let self else { return }; self.push(ReportController(store: self.store, kind: "profile", targetID: self.profileID))
+            guard let self, self.requireAccount() else { return }
+            self.push(ReportController(store: self.store, kind: "profile", targetID: self.profileID))
         })
         let follows = store.rows("follows").contains { $0.string("following_id") == profileID && $0.string("follower_id") == store.userID }
         let blocked = store.rows("blocks").contains { $0.string("blocked_id") == profileID && $0.string("blocker_id") == store.userID }
         let follow = action(follows ? "Following" : "Follow", icon: follows ? "icon-check" : "icon-add", filled: !follows) { [weak self] in
-            guard let self else { return }
+            guard let self, self.requireAccount() else { return }
             self.run {
                 try await self.store.perform("relationship.follow", ["profile_id": .string(self.profileID), "enabled": .bool(!follows)])
                 await self.loadStatistics()
@@ -383,7 +398,7 @@ final class PublicProfileController: TravelScreen {
         }
         follow.isEnabled = follows || !isBlocked(profileID, store: store)
         let message = action("Message", icon: "icon-chats", filled: false) { [weak self] in
-            guard let self else { return }
+            guard let self, self.requireAccount() else { return }
             self.run {
                 let result = try await self.store.perform("chat.direct", ["profile_id": .string(self.profileID)])
                 let id = result.string("conversation_id")
@@ -394,7 +409,7 @@ final class PublicProfileController: TravelScreen {
         message.isEnabled = !profile.bool("is_editorial") && !isBlocked(profileID, store: store)
         if profile.bool("is_editorial") { message.accessibilityHint = "This editorial collection does not accept private messages" }
         let block = iconButton("icon-block", label: blocked ? "Unblock traveler" : "Block traveler") { [weak self] in
-            guard let self else { return }
+            guard let self, self.requireAccount() else { return }
             self.confirm(blocked ? "Unblock traveler?" : "Block traveler?", message: blocked ? "They may interact with you again." : "Messaging and social interactions with this profile will be restricted.", destructive: !blocked) {
                 self.run {
                     try await self.store.perform("safety.block", ["profile_id": .string(self.profileID), "enabled": .bool(!blocked)])
